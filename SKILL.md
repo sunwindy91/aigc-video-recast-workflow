@@ -121,3 +121,31 @@ description: 视频角色替换（视频换人/换装/二创）的工程级工�
 6. **组装时长必须复核**：`minterpolate=fps=24` 在本环境每拍固定少输出 5 帧（25 帧→70 帧而非 75 帧），导致 58.25 秒成片缩成 54.29 秒。修正滤镜链：
    `minterpolate=fps=24:...,tpad=stop_mode=clone:stop=5,setpts=N/24/TB`
    最终时长应等于 `总帧数 / 8`。
+
+## 9. 本地 MiniMax H3 I2V：无 LoRA 的干净工艺（本项目最终主路线）
+
+上面第 4/5 节的 SD1.5 LoRA 逐帧重绘、镜头专属 LoRA 衍生，全片实测都是"四不像"。**最终成立的是本地 H3 FL2VA 图生视频，不用任何角色/风格 LoRA**。
+
+**两个分支务必分清**：
+- `Ref2VA`（R2V）：ref_image/ref_video 是软参考，会把所有镜头拉成全身定妆照，构图必漂移，不适合严格对分镜。
+- `FL2VA`（I2V）：以首帧为锚点生成后续帧，**首帧细节忠实延续**，这才是严格复刻分镜要用的分支。此前一直误用 Ref2VA，是长期漂移的根因。
+
+**官方 I2V 节点链**（ComfyUI 0.46.0，8GB 可跑，显存约 7.3GB）：
+`UNETLoader(fl2va_pruned_int8_convrot)` + `CLIPLoader(qwen3vl_32b_minimax_h3_nvfp4_awq, type=minimax)` +
+`VAELoader(video_vae_int8_convrot)` + `VAELoader(audio_vae_fp32)` +
+`MiniMaxH3ImageToVideo(first_frame=LoadImage)` → `BasicGuider` → `BasicScheduler(simple, steps=4)` →
+`KSamplerSelect(res_multistep)` → `RandomNoise` → `SamplerCustomAdvanced` → `VAEDecode` + `VAEDecodeAudio` →
+`CreateVideo(fps=24)` → `SaveVideo`。`LoraLoaderModelOnly` 只挂官方 4 步 turbo 加速 LoRA
+（`minimax_h3_fl2v_turbo_4step`），不挂任何角色/风格 LoRA。
+
+**帧数仍是 `17n+5`**：39/56/73/90/107/124。608×352、124 帧实测约 3 分 16 秒。
+
+**关键帧决定成败（纠错顺序不可颠倒）**：
+1. I2V 会忠实延续首帧的任何细节——**先精修首帧关键帧，再 I2V**。手部、袖口颜色、道具、服装颜色、人数，全部在首帧阶段锁死。
+2. 用户指出 S08 握伞手仍是原片深棕写实手，根因就是首帧没改；用 ImageGen 重做首帧，明确"白皙国漫手 + 蓝白袍袖口"，裁掉水印后才通过。
+3. **提示词只写动作节点，绝不描述新出现的身体部位**。写 "Her own hands stay still" 会额外生成一只粉袖手；改成 "Only one hand visible... No other hands anywhere" 才干净。
+4. 双人镜头人数必须写进 prompt（"EXACTLY TWO people, no third person"），否则 I2V 会补人。
+
+**全片批量**：每拍用各自的 `Sxx_start.png` 作首帧，按 `17n+5` 取 ≥ 目标时长的帧数，逐拍提交。详见 `batch_i2v_all.py`。
+
+**切点/音轨**：ffmpeg `select='gt(scene,0.30)'` 从目标片检测切点，合并邻近转场帧得到 N 拍边界；按切点时长逐拍裁切再 concat。抖音片尾（账号搜索页）不是正片，要裁掉。静音拼接后再替换 DJ 音轨并 loudnorm。详见 `assemble_i2v.py`。
