@@ -156,17 +156,51 @@ description: 视频角色替换（视频换人/换装/二创）的工程级工�
 
 **核心工艺**（本机 8GB 可跑，ComfyUI 0.46.0）：
 - 分支用 **ref2va**；加载官方 `MiniMaxH3FunControlNetApply` + `ModelPatchLoader(minimax_h3_fun_controlnet_union_pruned_int8_convrot)` + `LoraLoaderModelOnly(ref2v_turbo_4step)`。
-- **control_video = 原片该拍逐帧 Canny 边缘**（Canny 节点对 `GetVideoComponents` 输出的 image 序列提边），strength=1.0（拉到 2.0 会重影）。
+- **control_video = 原片该拍逐帧的控制图**（Canny / Depth / 原帧直传，由 `mode` 决定），strength=1.0（拉到 2.0 会重影）。
 - **参考图 = 原片该拍首帧**（不是官方剧照！官方剧照的背景/画风会压过控制，把石墙街道带跑成剧照场景）。因为对标视频本身已是目标角色，用它的帧作参考就能锁住身份+服装+背景+画风。
-- prompt 只写"follow the exact composition/background/movement of the control video"，**只在 Canny 抓不住的元素上补充**（水花、红花、红电话亭、突然入画的人），不要重复描述外观。
+- prompt 只写"follow the exact composition/background/movement of the control video"，**只在控制图抓不住的元素上补充**（水花、红花、红电话亭、突然入画的人），不要重复描述外观。
 
-**五个必须遵守的坑（都是实测踩出来的）**：
+### 10.1 控制模式必须逐拍择优（最重要的修正）
+
+**不要只用 Canny。** Canny 只提供线稿，颜色/材质/半透明元素（伞、水花、雨丝）全靠模型猜，必然产生**描边感 + 涂抹感**。实测 Canny 全片清晰度仅目标片的 **9%–38%（平均 25.7%）**，伞和水花糊成一团白雾。
+
+同一拍 S07 四模式对照（拉普拉斯方差清晰度）：目标片 293.7 / Canny 196.8 / Raw 原帧直传 230.8 / **Depth 263.6**。
+
+| 模式 | 适合 | 不适合 |
+|---|---|---|
+| **Depth**（DepthAnythingV2） | 单人特写、远景、**大物体道具（伞）**——伞完整无描边 | 双人近景互动（串脸、变性）、**密集小元素**（花丛/鸽群被画成大色块） |
+| **Canny** | 双人近景互动、**密集小元素**（花丛、鸽群边缘信息丰富） | 半透明/大面积物体（伞、水花糊成雾）、会产生描边涂抹 |
+| **Raw**（原帧直传） | 画质最干净 | 跟随最弱，动作和道具直接丢失 |
+
+实测 19 拍择优结果：Depth 6 拍（S04 特写、S05 扶梯、S07 甩伞、S13、S14、S16）/ Canny 11 拍 / 返工 2 拍。**两种模式都要跑全片，再逐拍肉眼择优混合组装。**
+
+其他已实测排除的变量：
+- 步数 4→12 **无增益**（255.8 vs 252.4，turbo LoRA 为 4 步设计）。
+- 分辨率 608×352→832×480 **反而失控**（伞变红色、人物手臂变形）。保持 608×352。
+
+### 10.2 画质天花板与超分
+
+H3（4 步 turbo + 608×352）画质天花板约在目标片的 **25–30%**，与控制模式无关。必须用后处理超分补：
+- `RealESRGAN_x4plus_anime_6B`（18M，**GitHub release** 下载，hf-mirror 上没有）逐帧 4x 后缩到 1216×704。
+- 实测 S10：统一 1216×704 下清晰度 9.9 → 364.9，线条锐利、发丝清晰、**无伪影**。
+- **逐拍超分**（30–118 帧/拍），不要整片一次超分（2432×1408×1170 帧会爆显存）。
+
+### 10.3 五个必须遵守的坑（都是实测踩出来的）
 1. **参考图必须用目标片自己的帧**，不是官方剧照、不是二手生成图。
 2. **帧数 ≤ 控制视频帧数**（按 17n+5 向下取）。超出部分模型自由发挥会导致结尾跳镜（S04 45 帧控制却生成 56 帧 → 结尾跳成全身）。
 3. **水印必须 cv2 inpaint 彻底去除**，且要覆盖**左上和右下两处**（右下裁掉不够，Canny 会把水印边缘当结构保留、模型再画回来）。
 4. **可变帧率视频必须 ffmpeg `-ss` 按秒定位切帧**，不能用 cv2 帧号 `int(t*fps)`（实测目标片 29.55fps 可变帧率，cv2 帧号会错位到别的镜头，S07 采到 S06 咖啡师）。
 5. **控制视频 ≤15s**；超过要切片。每拍独立生成再按切点拼接。
 
-**后期出现的元素**（首帧没有、中途才出现，如红电话亭、送花、窗外经过的人）：Canny 和首帧参考都锚不住，必须在 prompt 里显式描述，否则会丢失或画错（S11 红花、S15 红电话亭、S06 窗外双人都是这样返工修好的）。
+**后期出现的元素**（首帧没有、中途才出现，如红电话亭、送花、窗外经过的人、伸进画面的手）：控制图和首帧参考都锚不住，必须在 prompt 里显式描述，否则会丢失或画错。实测 S17 用 `"a hand in a white robe sleeve reaches in from the right side to take the red umbrella"` 修好了（之前 Canny 画成黑色剪影、Depth 画成白网状）。
 
-脚本：`prepare_funcontrol_inputs.py`（ffmpeg 按秒切帧+双角 inpaint 去水印）、`h3_funcontrol_recast.py`（单拍）、`batch_funcontrol_all.py`（批量）、`assemble_funcontrol.py`（切点拼接+音轨）。
+### 10.4 验收方法论
+
+**不能只凭肉眼抽检，也不能只信指标。**
+- `qc_sharpness.py`：逐拍拉普拉斯方差 vs 目标片，量化画质保持度。
+- `pick_best_mode.py`：SSIM + 清晰度双指标自动评分。
+- **但指标会被纹理骗**：Canny 把伞糊成白雾时，雾的边缘很锐利，清晰度数值反而虚高（S07 Canny 316 > Depth 306，肉眼 Depth 明显更好）；S17 Depth 画成白网状，清晰度 576 远超 Canny 127 但两者都错。**必须生成对照图肉眼复核**（`compare_modes.py`）。
+
+**权重下载**：HuggingFace 常不可达，用 `hf-mirror.com`。`depth_anything_v2_vitl.pth` 在 `depth-anything/Depth-Anything-V2-Large` 仓库（**不在** `lllyasviel/Annotators`）；RealESRGAN 在 GitHub release。
+
+脚本：`prepare_funcontrol_inputs.py`（ffmpeg 按秒切帧+双角 inpaint 去水印）、`h3_funcontrol_recast.py`（单拍，`--mode canny|depth|raw`）、`batch_funcontrol_all.py` / `batch_depth_all.py`（批量）、`assemble_mixed.py`（逐拍择优取片拼接）、`upscale_and_assemble.py`（超分+拼接+音轨）、`compare_modes.py`（双路线对照）、`pick_best_mode.py`（自动评分）、`qc_sharpness.py`（清晰度量化）。
