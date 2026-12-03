@@ -149,3 +149,24 @@ description: 视频角色替换（视频换人/换装/二创）的工程级工�
 **全片批量**：每拍用各自的 `Sxx_start.png` 作首帧，按 `17n+5` 取 ≥ 目标时长的帧数，逐拍提交。详见 `batch_i2v_all.py`。
 
 **切点/音轨**：ffmpeg `select='gt(scene,0.30)'` 从目标片检测切点，合并邻近转场帧得到 N 拍边界；按切点时长逐拍裁切再 concat。抖音片尾（账号搜索页）不是正片，要裁掉。静音拼接后再替换 DJ 音轨并 loudnorm。详见 `assemble_i2v.py`。
+
+## 10. 视频级换角迁移：严格复刻镜头/剧情的最终方案（H3 FunControlNet）
+
+第 9 节的 I2V 首帧法**只锁第 0 帧，后续动作靠 prompt 自由生成 → 剧情被改写**（实测：咖啡店窗外男女主消失、黄伞变黑伞、脸部特写变半身、甩伞动作全丢）。用户要"严格复刻原片镜头/剧情"时，**必须用视频级控制**：
+
+**核心工艺**（本机 8GB 可跑，ComfyUI 0.46.0）：
+- 分支用 **ref2va**；加载官方 `MiniMaxH3FunControlNetApply` + `ModelPatchLoader(minimax_h3_fun_controlnet_union_pruned_int8_convrot)` + `LoraLoaderModelOnly(ref2v_turbo_4step)`。
+- **control_video = 原片该拍逐帧 Canny 边缘**（Canny 节点对 `GetVideoComponents` 输出的 image 序列提边），strength=1.0（拉到 2.0 会重影）。
+- **参考图 = 原片该拍首帧**（不是官方剧照！官方剧照的背景/画风会压过控制，把石墙街道带跑成剧照场景）。因为对标视频本身已是目标角色，用它的帧作参考就能锁住身份+服装+背景+画风。
+- prompt 只写"follow the exact composition/background/movement of the control video"，**只在 Canny 抓不住的元素上补充**（水花、红花、红电话亭、突然入画的人），不要重复描述外观。
+
+**五个必须遵守的坑（都是实测踩出来的）**：
+1. **参考图必须用目标片自己的帧**，不是官方剧照、不是二手生成图。
+2. **帧数 ≤ 控制视频帧数**（按 17n+5 向下取）。超出部分模型自由发挥会导致结尾跳镜（S04 45 帧控制却生成 56 帧 → 结尾跳成全身）。
+3. **水印必须 cv2 inpaint 彻底去除**，且要覆盖**左上和右下两处**（右下裁掉不够，Canny 会把水印边缘当结构保留、模型再画回来）。
+4. **可变帧率视频必须 ffmpeg `-ss` 按秒定位切帧**，不能用 cv2 帧号 `int(t*fps)`（实测目标片 29.55fps 可变帧率，cv2 帧号会错位到别的镜头，S07 采到 S06 咖啡师）。
+5. **控制视频 ≤15s**；超过要切片。每拍独立生成再按切点拼接。
+
+**后期出现的元素**（首帧没有、中途才出现，如红电话亭、送花、窗外经过的人）：Canny 和首帧参考都锚不住，必须在 prompt 里显式描述，否则会丢失或画错（S11 红花、S15 红电话亭、S06 窗外双人都是这样返工修好的）。
+
+脚本：`prepare_funcontrol_inputs.py`（ffmpeg 按秒切帧+双角 inpaint 去水印）、`h3_funcontrol_recast.py`（单拍）、`batch_funcontrol_all.py`（批量）、`assemble_funcontrol.py`（切点拼接+音轨）。
